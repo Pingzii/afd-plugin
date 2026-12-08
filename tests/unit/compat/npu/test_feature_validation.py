@@ -14,6 +14,12 @@ from afd_plugin.compat.npu import (
     fail_if_unsupported_npu_afd_features,
     npu_afd_num_ubatches,
 )
+from afd_plugin.compat.npu.feature_validation import (
+    is_v41_sync_engram_dbo_candidate,
+    v41_sync_dbo_scope_errors,
+    validate_v41_sync_dbo_peer_contract,
+)
+from afd_plugin.config import parse_afd_config
 from afd_plugin.validation import validate_npu_model_runner_v2_config
 from tests.unit.fakes.async_ffn import load_async_modules, load_host_module
 from tests.unit.fakes.vllm_config import (
@@ -574,3 +580,98 @@ def test_dsv41_async_cam_is_rejected_at_admission():
 
     with pytest.raises(RuntimeError, match="synchronous CAMP2pAFDConnector"):
         _admit(config)
+
+
+def _v41_sync_dbo_config(
+    role: str = "attention",
+    *,
+    enforce_eager: bool = True,
+    **parallel_overrides,
+):
+    parallel = {
+        "enable_dbo": True,
+        "use_ubatching": True,
+        "num_ubatches": 2,
+        "ubatch_size": 4,
+        "data_parallel_size": 4,
+    }
+    parallel.update(parallel_overrides)
+    config = _vllm_config(
+        role=role,
+        connector="CAMP2pAFDConnector",
+        compute_gate_on_attention=False,
+        **parallel,
+    )
+    config.model_config.hf_text_config.model_type = "deepseek_v41"
+    config.model_config.enforce_eager = enforce_eager
+    config.engram_config = SimpleNamespace(cpu_offload=True, dp_shared_memory=True)
+    return config
+
+
+def test_dsv41_sync_engram_dbo_is_rejected_until_m2():
+    config = _v41_sync_dbo_config()
+
+    with pytest.raises(RuntimeError, match="Engram \\+ DBO is not supported yet"):
+        _admit(config)
+
+
+@pytest.mark.parametrize("enforce_eager", [True, False])
+def test_dsv41_sync_dbo_off_keeps_eager_and_graph_admitted(enforce_eager):
+    config = _vllm_config(
+        connector="CAMP2pAFDConnector",
+        compute_gate_on_attention=False,
+    )
+    config.model_config.hf_text_config.model_type = "deepseek_v41"
+    config.model_config.enforce_eager = enforce_eager
+    if not enforce_eager:
+        config.compilation_config.mode = 0
+        config.compilation_config.cudagraph_mode.name = "FULL_DECODE_ONLY"
+
+    _admit(config)
+
+
+def test_v41_sync_dbo_scope_accepts_supported_shape():
+    config = _v41_sync_dbo_config()
+    afd_config = parse_afd_config(config)
+
+    assert is_v41_sync_engram_dbo_candidate(config, afd_config)
+    assert v41_sync_dbo_scope_errors(config, afd_config) == ()
+
+
+@pytest.mark.parametrize(
+    "overrides,error",
+    [
+        ({"num_ubatches": 1}, "exactly 2 microbatches"),
+        ({"data_parallel_size": 1}, "Attention DP > 1"),
+        ({"tensor_parallel_size": 2}, "requires TP1"),
+    ],
+)
+def test_v41_sync_dbo_scope_rejects_unsupported_shape(overrides, error):
+    config = _v41_sync_dbo_config(**overrides)
+    afd_config = parse_afd_config(config)
+
+    assert error in " ".join(v41_sync_dbo_scope_errors(config, afd_config))
+
+
+def test_v41_sync_dbo_scope_rejects_graph():
+    config = _v41_sync_dbo_config(enforce_eager=False)
+    afd_config = parse_afd_config(config)
+
+    assert "requires eager execution" in " ".join(
+        v41_sync_dbo_scope_errors(config, afd_config)
+    )
+
+
+def test_v41_sync_dbo_peer_contract_rejects_mismatched_ubatches():
+    attention = _v41_sync_dbo_config(role="attention")
+    ffn = _v41_sync_dbo_config(role="ffn", num_ubatches=1)
+
+    with pytest.raises(RuntimeError, match="matching Attention/FFN num_ubatches"):
+        validate_v41_sync_dbo_peer_contract(attention, ffn)
+
+
+def test_v41_sync_dbo_peer_contract_accepts_matching_ubatches():
+    attention = _v41_sync_dbo_config(role="attention")
+    ffn = _v41_sync_dbo_config(role="ffn")
+
+    validate_v41_sync_dbo_peer_contract(attention, ffn)

@@ -75,6 +75,10 @@ def fail_if_unsupported_npu_afd_features(
         _fail_if_unsupported_sync_attention_gate(
             vllm_config, afd_config, extra_info, is_dsv4=is_dsv4
         )
+    if is_v41_sync_engram_dbo_candidate(vllm_config, afd_config):
+        # M1 keeps the existing production rejection. M2 opens this only after
+        # the stage-aware runner and peer launch check are implemented.
+        raise RuntimeError("DeepSeek-V4.1 Engram + DBO is not supported yet")
     from afd_plugin.connectors.npu.camp2p import CAMP2PExtraInfo
 
     if not isinstance(extra_info, CAMP2PExtraInfo):
@@ -133,6 +137,107 @@ def _is_dsv41_target(vllm_config: VllmConfig) -> bool:
         return True
     architectures = getattr(hf_config, "architectures", ()) or ()
     return any("DeepseekV41" in str(architecture) for architecture in architectures)
+
+
+V41_SYNC_DBO_UBATCHES = 2
+
+
+def is_v41_sync_engram_dbo_candidate(
+    vllm_config: VllmConfig,
+    afd_config: AFDConfig,
+) -> bool:
+    """Return whether this role requests the planned sync Engram+DBO path.
+
+    M1 uses this only to keep the production rejection explicit. M2 will use
+    the scope errors below to admit the implemented eager combination.
+    """
+
+    if (
+        not _is_dsv41_target(vllm_config)
+        or afd_config.connector != CAMP2P_CONNECTOR
+        or afd_config.compute_gate_on_attention
+        or getattr(vllm_config, "engram_config", None) is None
+    ):
+        return False
+    parallel = vllm_config.parallel_config
+    return bool(parallel.enable_dbo or parallel.use_ubatching)
+
+
+def v41_sync_dbo_scope_errors(
+    vllm_config: VllmConfig,
+    afd_config: AFDConfig,
+) -> tuple[str, ...]:
+    """Return scope violations for the planned eager sync Engram+DBO path.
+
+    An empty tuple for a non-candidate means the request is outside this path,
+    not that it is supported. Callers must first check the candidate predicate.
+    """
+
+    if not is_v41_sync_engram_dbo_candidate(vllm_config, afd_config):
+        return ()
+    parallel = vllm_config.parallel_config
+    errors: list[str] = []
+    if not vllm_config.model_config.enforce_eager:
+        errors.append("requires eager execution")
+    if not parallel.use_ubatching:
+        errors.append("requires use_ubatching")
+    if int(parallel.num_ubatches) != V41_SYNC_DBO_UBATCHES:
+        errors.append(f"requires exactly {V41_SYNC_DBO_UBATCHES} microbatches")
+    if afd_config.role == "attention" and int(parallel.data_parallel_size) <= 1:
+        errors.append("requires Attention DP > 1")
+    if int(parallel.tensor_parallel_size) != 1:
+        errors.append("requires TP1")
+    if int(parallel.pipeline_parallel_size) != 1:
+        errors.append("requires PP1")
+    if int(parallel.prefill_context_parallel_size) != 1:
+        errors.append("requires PCP1")
+    if int(parallel.decode_context_parallel_size) != 1:
+        errors.append("requires DCP1")
+    if parallel.use_sequence_parallel_moe:
+        errors.append("does not support sequence-parallel MoE")
+    return tuple(errors)
+
+
+def validate_v41_sync_dbo_peer_contract(
+    attention_config: VllmConfig,
+    ffn_config: VllmConfig,
+) -> None:
+    """Check A/F stage counts before launch.
+
+    This is a joint-launch helper: it needs both role configurations. It is not
+    a replacement for either role's single-side admission and must be called by
+    the launcher that writes both commands. Until that launcher is wired, the
+    production path remains rejected.
+    """
+
+    attention_afd = parse_afd_config(attention_config)
+    ffn_afd = parse_afd_config(ffn_config)
+    if (
+        attention_afd.role != "attention"
+        or ffn_afd.role != "ffn"
+        or not _is_dsv41_target(attention_config)
+        or not _is_dsv41_target(ffn_config)
+        or attention_afd.connector != CAMP2P_CONNECTOR
+        or ffn_afd.connector != CAMP2P_CONNECTOR
+        or attention_afd.compute_gate_on_attention
+        or ffn_afd.compute_gate_on_attention
+    ):
+        raise RuntimeError(
+            "V4.1 sync DBO peer check requires Attention and FFN roles using "
+            "synchronous CAMP2P with FFN-side routing",
+        )
+    attention_ubatches = int(attention_config.parallel_config.num_ubatches)
+    ffn_ubatches = int(ffn_config.parallel_config.num_ubatches)
+    if attention_ubatches != ffn_ubatches:
+        raise RuntimeError(
+            "V4.1 sync DBO requires matching Attention/FFN num_ubatches; "
+            f"got attention={attention_ubatches}, ffn={ffn_ubatches}",
+        )
+    if attention_ubatches != V41_SYNC_DBO_UBATCHES:
+        raise RuntimeError(
+            "V4.1 sync DBO requires exactly "
+            f"{V41_SYNC_DBO_UBATCHES} microbatches; got {attention_ubatches}",
+        )
 
 
 def _fail_if_unsupported_sync_attention_gate(
