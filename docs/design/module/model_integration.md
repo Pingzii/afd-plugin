@@ -230,7 +230,10 @@ registers lazy AFD wrapper paths under `AFD`-prefixed aliases.
 
 Only AFD workers switch their worker-local model configuration to the matching
 alias before constructing the AFD model runner. Non-AFD workers keep the
-checkpoint architecture and resolve to vLLM's native model class.
+checkpoint architecture and resolve to vLLM's native model class. The GLM-5.4
+AFD config hook rejects `moe_layer_freq != 1` and
+`use_sequence_parallel_moe=True`; non-AFD GLM configs retain their native
+admission behavior.
 For CUDA FFN workers and standalone GPU FFN services using a routed-experts
 connector, Qwen3 MoE, DeepSeek V2 and Gemma 4 select their internal FFN-only
 shell alias (`AFDQwen3MoeRoutedExperts` / `AFDDeepseekV2RoutedExperts` /
