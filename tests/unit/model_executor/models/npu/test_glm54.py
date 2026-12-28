@@ -4,6 +4,8 @@
 
 from __future__ import annotations
 
+import gc
+import weakref
 from types import SimpleNamespace
 from typing import Protocol
 
@@ -271,6 +273,7 @@ def _mega_ffn_config():
 def _fake_mega_native(
     built: list[nn.Module],
     loaded: list[tuple[str, torch.Tensor]] | None = None,
+    released: list[weakref.ReferenceType] | None = None,
 ) -> SimpleNamespace:
     class _Layout:
         @staticmethod
@@ -296,11 +299,17 @@ def _fake_mega_native(
             self.gate.e_score_correction_bias = nn.Parameter(torch.zeros(1))
             self.experts = nn.Module()
             self.experts.gate = self.gate
+            self.experts._gate = self.gate
             self.experts.router = nn.Linear(1, 1, bias=False)
             self.experts.routed_experts = nn.Linear(1, 1, bias=False)
+            self.experts.routed_experts.router = self.experts.router
             self.experts.routed_experts.e_score_correction_bias = nn.Parameter(
                 torch.zeros(1)
             )
+            if released is not None:
+                released.extend(
+                    (weakref.ref(self.gate), weakref.ref(self.experts.router))
+                )
             built.append(self)
 
         def forward(self, hidden_states):
@@ -330,10 +339,11 @@ def _fake_mega_native(
 
 def test_mega_ffn_builds_routed_only_native_modules(monkeypatch):
     built: list[nn.Module] = []
+    released: list[weakref.ReferenceType] = []
     monkeypatch.setattr(
         glm54_mega,
         "_load_glm54_native",
-        lambda: _fake_mega_native(built),
+        lambda: _fake_mega_native(built, released=released),
     )
 
     model = AFDGlm54MegaFFN(vllm_config=_mega_ffn_config())
@@ -346,6 +356,8 @@ def test_mega_ffn_builds_routed_only_native_modules(monkeypatch):
         for slot in model.get_experts_layer_indices()
     }
     assert not any("gate" in name or "router" in name for name in parameters)
+    gc.collect()
+    assert all(reference() is None for reference in released)
 
 
 def test_mega_ffn_load_weights_filters_to_routed_experts(monkeypatch):

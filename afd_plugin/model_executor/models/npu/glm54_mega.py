@@ -106,14 +106,16 @@ def _drop_mega_f_router(moe: nn.Module) -> None:
     if experts is not None:
         if getattr(experts, "gate", None) is not None:
             experts.gate = None
+        if getattr(experts, "_gate", None) is not None:
+            experts._gate = None
         if getattr(experts, "router", None) is not None:
             experts.router = None
         routed_experts = getattr(experts, "routed_experts", None)
-        if (
-            routed_experts is not None
-            and getattr(routed_experts, "e_score_correction_bias", None) is not None
-        ):
-            routed_experts.e_score_correction_bias = None
+        if routed_experts is not None:
+            if getattr(routed_experts, "router", None) is not None:
+                routed_experts.router = None
+            if getattr(routed_experts, "e_score_correction_bias", None) is not None:
+                routed_experts.e_score_correction_bias = None
 
 
 def _take_owner_w8a8_weights(
