@@ -43,6 +43,7 @@ if TYPE_CHECKING:
 _GLM54_MEGA_GEOMETRY = (6144, 2048, 256, 8)
 _MAX_SWIGLU_LIMIT = 3.4028234663852886e38
 _GLM54_MEGA_MODEL_TYPES = frozenset(("glm_loop", "glm_loop_text"))
+_MEGA_W8A8_OWNED_WEIGHTS = "_afd_mega_w8a8_owned_weights"
 
 
 def _glm54_text_config(config: VllmConfig):
@@ -96,6 +97,68 @@ def glm54_mega_model_spec(config: VllmConfig) -> MegaModelSpec:
     )
 
 
+def _drop_mega_f_router(moe: nn.Module) -> None:
+    """Remove F-unused router state after native MoE construction."""
+    gate = getattr(moe, "gate", None)
+    if gate is not None:
+        moe.gate = None
+    experts = getattr(moe, "experts", None)
+    if experts is not None:
+        if getattr(experts, "gate", None) is not None:
+            experts.gate = None
+        if getattr(experts, "router", None) is not None:
+            experts.router = None
+        routed_experts = getattr(experts, "routed_experts", None)
+        if (
+            routed_experts is not None
+            and getattr(routed_experts, "e_score_correction_bias", None) is not None
+        ):
+            routed_experts.e_score_correction_bias = None
+
+
+def _take_owner_w8a8_weights(
+    owner: nn.Module,
+    *,
+    hidden: int,
+    intermediate: int,
+) -> LayerWeights:
+    """Take sole ownership of one W8A8 bank's output-major weight views.
+
+    Native W8A8 post-load storage is transposed and may still be retained by
+    the native buffers. Convert once, replace the owner parameters, and release
+    those buffers; repeated extraction returns the same storage.
+    """
+    owned = getattr(owner, _MEGA_W8A8_OWNED_WEIGHTS, None)
+    if owned is not None:
+        return owned
+    weight1 = owner.w13_weight.detach().transpose(1, 2).contiguous()
+    weight2 = owner.w2_weight.detach().transpose(1, 2).contiguous()
+    scale1 = (
+        owner.w13_weight_scale.detach().view(torch.uint8).transpose(1, 2).contiguous()
+    )
+    scale2 = (
+        owner.w2_weight_scale.detach().view(torch.uint8).transpose(1, 2).contiguous()
+    )
+    weights = convert_expert_weights_w8a8(
+        weight1,
+        weight2,
+        scale1,
+        scale2,
+        hidden=hidden,
+        intermediate=intermediate,
+    )
+    owner.w13_weight.data = weight1
+    owner.w2_weight.data = weight2
+    owner.w13_weight_scale.data = scale1
+    owner.w2_weight_scale.data = scale2
+    for attribute in ("_mxfp8_moe_buffers", "_mxfp8_moe_parameters"):
+        buffers = getattr(owner, attribute, None)
+        if isinstance(buffers, dict):
+            buffers.clear()
+    setattr(owner, _MEGA_W8A8_OWNED_WEIGHTS, weights)
+    return weights
+
+
 def extract_glm54_mega_expert_weights(
     layers: Iterable[object],
     plan: Glm54ExecutionPlan,
@@ -123,17 +186,8 @@ def extract_glm54_mega_expert_weights(
             raise ValueError("FFN EP rank must own contiguous experts")
         if descriptor.physical_bank in result:
             raise ValueError("GLM-5.4 Mega physical bank has multiple owners")
-        result[descriptor.physical_bank] = convert_expert_weights_w8a8(
-            owner.w13_weight.detach().transpose(1, 2).contiguous(),
-            owner.w2_weight.detach().transpose(1, 2).contiguous(),
-            owner.w13_weight_scale.detach()
-            .view(torch.uint8)
-            .transpose(1, 2)
-            .contiguous(),
-            owner.w2_weight_scale.detach()
-            .view(torch.uint8)
-            .transpose(1, 2)
-            .contiguous(),
+        result[descriptor.physical_bank] = _take_owner_w8a8_weights(
+            owner,
             hidden=hidden,
             intermediate=intermediate,
         )
@@ -199,7 +253,7 @@ class AFDGlm54MegaFFN(Glm54FfnShell):
         def build_moe(descriptor: Glm54FfnModule) -> nn.Module:
             moe_config = copy(text_config)
             object.__setattr__(moe_config, "n_shared_experts", None)
-            return native.deepseek_v2.DeepseekV2MoE(
+            moe = native.deepseek_v2.DeepseekV2MoE(
                 config=moe_config,
                 parallel_config=role_vllm_config.parallel_config,
                 quant_config=role_vllm_config.quant_config,
@@ -208,6 +262,8 @@ class AFDGlm54MegaFFN(Glm54FfnShell):
                     not native.deepseek_v2.rocm_aiter_ops.is_fused_moe_enabled()
                 ),
             )
+            _drop_mega_f_router(moe)
+            return moe
 
         super().__init__(plan=plan, build_moe=build_moe)
         self.vllm_config = role_vllm_config
