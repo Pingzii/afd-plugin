@@ -20,7 +20,7 @@ upstream_refs:
   - "Public synchronous adapter reference: 90a6a1140a0ff0d530e9848ea5108589bb72ccc4"
   - "Public host contract reference: fb2550ca78ab0c02b4c0863575f53efe5f91cf70"
 verified_platform_refs:
-  - "Plan only: P0 not started; target-Mega GLM single-source and batching device execution unqualified"
+  - "Plan only: P0 not started; W8A8-first; 8A16F unverified; W4A4 deferred; target-Mega GLM single-source and batching device execution unqualified"
 related_issues:
   - "#778"
   - "#780"
@@ -61,17 +61,61 @@ RFC #778 and #780. Repository-wide runtime and support documentation remains
 authoritative in [installation](../../installation.md) and
 [support](../../support.md); this draft does not add a support-matrix entry.
 
+## 0. W8A8-first execution order
+
+The implementation order is revised: **use a W8A8/MXFP8 checkpoint to prove the
+GLM Mega adaptation and batching protocol first; replace only the compute and
+format path with W4A4 later for the 8-card target.** This supersedes the
+W4A4-first prerequisite and the C2-first communication choice in the earlier
+draft.
+
+- W8A8 8A8F has been reported not to fit; **8A16F (three machines) is only a
+  candidate topology**, not an accepted configuration. Its 24-rank
+  same-supernode MTE topology, expert partition, and per-rank capacity have not
+  been verified. Synchronous CAMP2P results do not establish Mega MTE support.
+- The candidate Phase 1 checkpoint is `GLM-5.4-OPD-MXFP8` (reported
+  `quant_method=mxfp8`, `fmt=e4m3`, weight block `[1,32]`, about 726.654 GiB).
+  INT8 per-channel W8A8 is a different format and is not assumed compatible.
+  Actual checkpoint reads and runtime qualification remain with the site that
+  has access to the weights.
+- The target Mega kernel has an A8W8/FP8 branch and `SplitBuffer` already
+  accepts FP8 dispatch. The target Mega model admission/weight extractor is
+  currently W4A8-specific; GLM W8A8 weight extraction and admission must be
+  implemented rather than assuming the DeepSeek extractor.
+- Phase 1 uses the existing FP8 dispatch. **C2 BF16 transport is deferred to
+  the W4A4 phase** and is not a prerequisite for W8A8.
+- The shared model/protocol parts are reused: GLM loop/attention/KV, remote
+  proxies, logical/physical/canonical mapping, A router/shared and F
+  routed-only placement, source descriptors, `BatchPlanV1`, ready selection,
+  return ownership, and lifecycle.
+- W4A4 replaces and is accepted through the compute/format portions; it does
+  not require a second GLM adapter or batching rewrite.
+- The sync CAMP2P W4A4 Graph performance track is independent: its success or
+  failure does not automatically gate async development. Joint handling is
+  required only for a native model-correctness problem shared by both paths.
+- Blue-zone manifest analysis may use exported config, safetensors headers, and
+  quantization metadata. Actual checkpoint reads require the site with weight
+  access; this analysis does not need model loading or an NPU.
+
 ## 1. Decision
 
 FFN cross-loop ready batching will be implemented on the **asynchronous Mega connector** (`CAMAsyncMegaAFDConnector`), not on synchronous CAMP2P.
 
-- Synchronous CAMP2P W4A4 8A8F remains the separately selected Stage 1 baseline. It receives no ready batching or automatic connector fallback in this plan.
-- The first PoC uses the currently available W4A4-labelled Ascend 950 checkpoint. No alternative checkpoint is assumed available for this workstream. These are initial implementation constraints, not permanent RFC-wide restrictions or a general capacity claim about W8A8. Therefore:
-    - do not switch to a different pure W8A8 checkpoint;
-    - do not use a W4A8 Mega shortcut;
-    - **W4A4 support in the target Mega path is a prerequisite**, not an optional follow-up.
-- The checkpoint name contains `prelude13-coda13-w8a8`. Export a per-bank quantization manifest before deciding what is actually W4A4. If the original checkpoint contains legal W8A8 banks, they are part of the original model and must not be rejected; the restriction concerns replacement by a different pure W8A8 release, not legal mixed-format banks in the original checkpoint.
-- Do not switch connectors, checkpoints, or quantization formats silently when a gate fails. Stop and report the gate.
+- Synchronous CAMP2P W4A4 8A8F remains the separately selected Stage 1
+  baseline. It receives no ready batching or automatic connector fallback in
+  this plan.
+- Phase 1 uses a W8A8/MXFP8 checkpoint to prove the GLM Mega adaptation and
+  batching protocol. W4A4 compute/format support is Phase 2 and is no longer a
+  prerequisite for the GLM adapter or host protocol.
+- A W4A8 Mega shortcut remains out of scope. The W4A8 label is not accepted in
+  place of the selected W8A8 format.
+- The legacy W4A4 checkpoint name contains `prelude13-coda13-w8a8`. Its
+  per-bank manifest remains required for the later W4A4 phase; legal mixed
+  banks in that checkpoint must not be rejected merely because they are not
+  pure W4A4.
+- Do not switch connectors, checkpoints, or quantization formats silently when
+  a gate fails. Stop and report the gate. 8A16F and same-supernode MTE remain
+  unverified candidates, not achieved gates.
 
 ## 2. Target path disambiguation
 
@@ -83,7 +127,7 @@ There are two different “Mega” code paths. This plan targets only the first.
 - Model spec: `MegaModelSpec` in `afd_plugin/connectors/npu/async_mega/mega_layers.py`.
 - Expert weight contract: `LayerWeights` and the independent `mega_weights.convert_expert_weights()` / `pack_layer_weights()` path.
 - Runtime/operator: `afd_plugin/connectors/npu/async_mega/mega_runtime.py` (`SplitBuffer`, `mega_ffn`) and `mega_pair_plan_contract`.
-- Existing target Mega path uses packed FP4 expert weights with group-32 E8M0 scales and FP8 activation dispatch; its admission currently accepts the DeepSeek-V4/V4.1 family. GLM and W4A4 must be extended here.
+- Existing target Mega path uses packed FP4 expert weights with group-32 E8M0 scales and FP8 activation dispatch; its admission currently accepts the DeepSeek-V4/V4.1 family. The kernel has an A8W8/FP8 branch, but the GLM/W8A8 model admission and weight extraction are not implemented. W8A8 is the Phase 1 path; W4A4 is Phase 2.
 
 ### Non-target: Async CAM layered/Mega executor path
 
@@ -95,10 +139,12 @@ There are two different “Mega” code paths. This plan targets only the first.
 
 ### In scope
 
-- Original-format expert computation, including W4A4, with C2 BF16 communication in the target Mega path.
+- Phase 1: W8A8/MXFP8 expert computation with the existing FP8 dispatch in the target Mega path.
+- Phase 2 (deferred): W4A4 compute/format replacement and acceptance, including C2 if selected for that phase.
 - GLM-5.4 Mega A/F placement:
     - A keeps attention, KV, indexer, router, and shared experts.
     - F owns routed experts only (`shared_experts=0`), using the existing logical/physical/canonical mapping.
+- Candidate 8A16F topology, subject to same-supernode MTE and capacity gates.
 - Single-source target Mega correctness first.
 - Up to two ready A-DP sources per combined routed-expert execution; first version only two **different** DPs.
 - Same-pass and cross-pass readiness; loop pass is an attribution tag, not a compatibility condition.
@@ -106,14 +152,16 @@ There are two different “Mega” code paths. This plan targets only the first.
 - Host selector/state-machine, early opportunity trace, and device multi-source PoC.
 - Production selector behind a default-off option if the trace justifies it.
 
-### Out of scope
+### Out of scope for Phase 1
 
+- W4A4 compute/kernel work and C2 BF16 transport.
 - Synchronous CAMP2P batching protocol changes.
 - DBO/ubatching.
 - Graph support for Mega.
 - More than two sources in the first implementation.
 - Replacing or modifying the checkpoint.
 - Native baseline/parity work; it remains tracked separately on PR #780. Native/colocated comparison in P5 is an external dependency, not part of this plan’s implementation.
+- Any fallback to a different connector, W4A8 checkpoint, or pure W8A8 release when a gate fails.
 
 ## 4. Architecture
 
@@ -247,11 +295,29 @@ Storage ownership table:
 | Model weights/workspace | model/worker lifetime | process shutdown/reset only |
 | Sequence/session slot | source owner + consumers | generation retired and no outstanding claim |
 
-### 4.5 Target Mega execution and native W4A4 integration
+### 4.5 Target Mega execution: W8A8 first, W4A4 phase deferred
 
-Current target behavior: F submits one `mega_ffn()` call; the device side chooses the source and performs the computation. Current native W4A4 is a staged sequence: activation quantization, GMM1, intermediate activation quantization, and GMM2. These are not directly interchangeable. Replacing the target Mega kernel with separate Python native calls is not assumed.
+**Phase 1 (W8A8/MXFP8):** the target Mega kernel already has an A8W8/FP8
+branch, and `SplitBuffer` already uses FP8 dispatch. The existing `mega_ffn()`
+call and the host-only explicit-plan guard remain the execution base. The open
+Phase 1 work is the W8A8 model/weight path, not a new A8W8 kernel:
 
-The first PoC uses a **staged execution interface**:
+- a GLM W8A8 weight extractor and model admission path;
+- per-bank W8A8 manifest and scale/weight layout validation;
+- 8A16F same-supernode MTE and per-rank capacity gates;
+- GLM Mega A/F placement using the shared model/protocol code.
+
+The Phase 1 path uses existing FP8 dispatch. It does not use C2 BF16 transport.
+
+**Phase 2 (W4A4):** the earlier staged native W4A4 interface below is deferred
+and becomes relevant only after the GLM W8A8 Mega path and batching protocol
+are established. Current target behavior: F submits one `mega_ffn()` call; the
+device side chooses the source and performs the computation. Native W4A4 is a
+staged sequence: activation quantization, GMM1, intermediate activation
+quantization, and GMM2. These are not directly interchangeable. Replacing the
+target Mega kernel with separate Python native calls is not assumed.
+
+The Phase 2 W4A4 PoC uses a **staged execution interface**:
 
 ```text
 accept BatchPlanV1
@@ -260,7 +326,7 @@ accept BatchPlanV1
   -> Mega combine / return per source
 ```
 
-Open interface items that P0/P1 must close:
+Open interface items that P6 must close:
 
 - how the dynamic bank, effective row count, and per-bank expert counts are passed to the compute operators;
 - whether small control information may round-trip to host for the PoC;
@@ -285,11 +351,18 @@ Implementation order:
 
 “One aggregated execution” does **not** mean only one kernel launch. The native staged path may launch several kernels; the requirement is that the two sources are aggregated per expert before computation, not that two separate FFN passes are executed. Actual HBM-traffic savings must be measured later.
 
-### 4.6 W4A4 compute and communication formats
+### 4.6 Format phases: W8A8 first, W4A4 later
 
-Compute format and communication format are separate decisions.
+**Phase 1 (W8A8/MXFP8):** use the selected `GLM-5.4-OPD-MXFP8`-style checkpoint
+with the existing FP8 dispatch and the target Mega A8W8/FP8 branch. Do not use
+C2 BF16 transport in this phase. INT8 per-channel W8A8 is not the same format
+and is not assumed compatible. The current `MegaModelSpec`/weight extractor is
+W4A8-specific; GLM W8A8 admission and extraction are required.
 
-**Compute format (W4A4 banks in target Mega):**
+The Phase 2 W4A4 compute and communication details below are retained for the
+later replacement/acceptance phase; they do not gate Phase 1.
+
+**Phase 2 compute format (W4A4 banks in target Mega):**
 
 - weights are packed FP4 with group-32 E8M0 scales, as in the target Mega weight contract;
 - activation semantics are A4W4: input is quantized to 4-bit MXFP4 on the required side;
@@ -298,7 +371,7 @@ Compute format and communication format are separate decisions.
 - verify the actual checkpoint weight/scale layout against `mega_weights.convert_expert_weights()` before assuming compatibility;
 - native W4A4 implementations use `dispose_tensor()`; reuse must not free communication windows, source inputs, or buffers still owned by the Mega protocol.
 
-**Mixed-bank execution:**
+**Phase 2 mixed-bank execution:**
 
 The manifest must map each bank to at least:
 
@@ -307,15 +380,16 @@ bank -> weight format, scale format, activation quantization rule,
         compute entry point, workspace requirement
 ```
 
-- If the original checkpoint contains both W4A4 and W8A8 banks, the first implementation must cover the bank types that are actually traversed by the workload.
+- If the original checkpoint contains both W4A4 and W8A8 banks, the Phase 2 implementation must cover the bank types that are actually traversed by the workload.
 - Unsupported required execution formats must fail before startup with an explicit “unsupported bank execution format” error, including the bank identity.
 - A legal checkpoint must not be rejected as malformed merely because it contains a format the first implementation has not added.
 - Do not discover unsupported banks after startup or silently change the precision.
 
-**Communication format (P0 decision):**
+**Communication format (Phase 2 / W4A4):**
 
-- **C2 first**: unified BF16 transport, with per-bank original activation quantization performed on the F side.
-- **C1 later**: FP4 payload plus scale transport, with target Mega support.
+- Phase 1 W8A8 uses the existing FP8 dispatch and does not use C2.
+- **C2 first (Phase 2)**: unified BF16 transport, with per-bank original activation quantization performed on the F side.
+- **C1 later (Phase 2)**: FP4 payload plus scale transport, with target Mega support.
 - C2 does not become W4A8 merely because transport is BF16; compute quantization remains per-bank original format.
 - Current target `SplitBuffer` accepts only FP8 dispatch; C2 requires real communication-layout, capacity, buffer, and dispatch changes, not a configuration shortcut. C1 also requires target-protocol support.
 - Record C2 bandwidth/workspace overhead separately; C2 is a PoC choice, not a performance claim.
@@ -324,17 +398,18 @@ Input quantization, intermediate activation quantization, and output combine mus
 
 ## 5. Work packages and dependencies
 
-P0-P5 are work packages within RFC #778 **Stage 2**. They do not replace the
+P0-P6 are work packages within RFC #778 **Stage 2**. They do not replace the
 RFC's three stages: model adaptation, ready batching, and DBO.
 
 | Package | Dependency / permitted parallel work | Status |
 | --- | --- | --- |
-| P0 | First device feasibility gate; independent host protocol design may start while its inputs are collected | **Not started; no PASS** |
-| P1 | Requires P0; single-source model/transport/compute correctness before real-model batching | Planned; no target-Mega model qualification |
+| P0 | First W8A8/MXFP8, topology, and capacity feasibility gate; independent host protocol design may start while its inputs are collected | **Not started; no PASS; 8A16F unverified** |
+| P1 | Requires P0; W8A8/MXFP8 single-source GLM/transport/model correctness before real-model batching | Planned; no target-Mega W8A8 model qualification |
 | P2 | Independent host design/tests may start now and run alongside P1; finalize contracts against P0 outputs | Planned; #781 is preliminary host ABI work, not this selector/state machine |
 | P3 | After P0, synthetic data-path development may run alongside P1; device protocol acceptance requires the minimum P2 plan/lifecycle contract and its tests | Planned; no multi-source device qualification |
-| P4 | Requires P1 single-source GLM; collect opportunity traces early, without waiting for P3 to finish | Planned; no real GLM Mega opportunity evidence |
+| P4 | Requires P1 single-source W8A8 GLM; collect opportunity traces early, without waiting for P3 to finish | Planned; no real GLM Mega opportunity evidence |
 | P5 | Requires P2 protocol, P3 two-source correctness, and P4's proceed decision | Planned; no production selector or performance qualification |
+| P6 | Phase 2 (deferred): W4A4 compute/format replacement and acceptance, only after the W8A8 model/protocol/batching path | Deferred; no W4A4 target-Mega qualification |
 
 P0 decides whether the topology, supported bank formats, resource budget, and
 compute/control interface provide a feasible route. A P0 PASS would not mean
@@ -343,25 +418,41 @@ implemented. Their implementation and device qualification belong to P1/P3.
 An unresolved or failed device feasibility gate stops dependent device work;
 standalone host protocol work does not establish that the gate passed.
 
-### P0. Go/no-go: checkpoint manifest, topology, format, and compute interface
+### P0. Go/no-go: W8A8/MXFP8 checkpoint, 8A16F topology, capacity, and model path
 
-- Export a per-bank quantization manifest for the actual checkpoint; do not infer from the `prelude13-coda13-w8a8` name. Preserve legal mixed banks.
-- For each bank record weight/scale format, activation quantization rule, compute entry, and workspace requirement.
-- Confirm W4A4/MXFP4 weight/scale layout, activation format, per-rank shard layout, and target Mega weight conversion compatibility.
-- Verify target-device communication topology: current `SplitBuffer` requires same-supernode MTE with `topo_type=0`. Synchronous two-node CAMP2P success does not establish Mega MTE availability. If the target nodes are not same-supernode, stop and report; do not assume.
-- Recompute capacity for A router/shared + F routed-only, C2 BF16 communication buffers, per-bank quantization scratch, and compute workspace on the target nodes.
-- Choose the target Mega compute interface: native W4A4 primitives with the staged interface, or a target-Mega kernel extension. C2 is the proposed first communication format.
-- Audit the existing AFD async-Mega A4W4 template remnants before treating them as reusable: the current W4 wave GMM1 still calls `RunGmm1A8W4` (FP8 static assertion), the declared `ENABLE_A4W4` is not wired into that GMM1 path, and E2M1 mode promotes intermediate activation quantization to FP8 and uses GMM2 A8W4. This does not establish native staged W4A4 semantics. Verify input quantization, post-SwiGLU activation quantization, and GMM2 against the frozen native reference; do not assume a runtime/tiling-only switch or lower the development estimate before this audit passes. FP4 send/recv verification belongs to the C1 investigation, not the C2 first-version prerequisite.
-- If native operators need host-side control data for the PoC, explicitly measure and record that overhead; if device-only control is required, choose the target-kernel extension path.
-- This is the first device go/no-go gate. It is **not started**; no topology, format, interface, or capacity PASS is claimed.
+- Confirm the Phase 1 W8A8/MXFP8 checkpoint identity and format (candidate:
+  `GLM-5.4-OPD-MXFP8`, reported `quant_method=mxfp8`, `fmt=e4m3`,
+  weight block `[1,32]`, about 726.654 GiB). Do not substitute INT8 per-channel
+  W8A8 or a pure W8A8 release without an explicit gate.
+- Confirm the target Mega A8W8/FP8 kernel branch and `SplitBuffer` FP8 dispatch
+  compatibility. Implement/validate the GLM W8A8 weight extractor and model
+  admission; the existing target `mega_weights`/`MegaModelSpec` path is
+  W4A8-specific and the DeepSeek extractor is not assumed reusable.
+- 8A16F is only a **candidate** three-machine topology. Confirm the 24 ranks are
+  one same-supernode MTE domain with `topo_type=0`. Existing public Mega device
+  evidence is 2A2F/4A4F on a single node; historical A1/F12 W8A8 evidence is
+  non-Mega, single-node A3. Synchronous CAMP2P success does not establish Mega
+  MTE support. If the nodes are not one Mega MTE supernode, stop and report.
+- Recompute per-rank capacity for A router/shared + F routed-only using the real
+  W8A8 manifest: 726.654 GiB total and 699.032664 GiB F-owned are reported
+  static figures; 8A16F gives 16 F ranks (about 43.7 GiB/F before overhead),
+  while A=8 retains attention/router/shared and KV. Include activation,
+  workspace, and communication buffers.
+- Record the Phase 1 W8A8 checkpoint/format and topology gates. The legacy
+  W4A4 `prelude13-coda13-w8a8` manifest and the A4W4 template audit are Phase 2
+  gates (P6); they are not required to start the W8A8 model/protocol path.
+- This is the first device go/no-go gate. It is **not started**; no 8A16F
+  topology, W8A8 format, interface, or capacity PASS is claimed.
 
-### P1. W4A4 single-source target Mega
+### P1. W8A8/MXFP8 single-source target Mega
 
 - New GLM Mega A/F adapters with A router/shared and F routed-only placement.
-- Extend target Mega model spec/weight extraction; load the checkpoint per-bank manifest and original-format weights/scales.
-- Run single-source target Mega correctness through the staged interface.
-- Freeze routed-branch row output, expert counts, routing, and output-ownership comparisons against the sync reference before batching.
-- No batching, no selector yet.
+- Implement GLM W8A8 weight extraction/model admission and load the Phase 1
+  checkpoint manifest; use existing FP8 dispatch, not C2.
+- Run single-source target Mega correctness. Freeze routed-branch row output,
+  expert counts, routing, and output-ownership comparisons against the W8A8
+  reference before batching.
+- No batching, no selector yet. W4A4 compute is not a precondition.
 
 ### P2. Host selector and protocol
 
@@ -398,6 +489,26 @@ Requires P2, P3, and the P4 proceed decision; a promising opportunity trace alon
 - Report pair rate, cross-pass share, expert overlap, queue delay, F idle, prefill tokens/s, TTFT, TPOT, and tails.
 - Keep accuracy/lifecycle regressions gated separately from performance.
 
+### P6. W4A4 compute/format replacement and acceptance (Phase 2, deferred)
+
+This package is not a prerequisite for Phase 1 model/protocol/batching work.
+
+- After the W8A8 model/protocol/batching path is established, replace only the
+  compute/format portions with W4A4; retain the GLM adapter, placement, source
+  descriptors, plan, selector, and batching lifecycle.
+- Export the legacy W4A4 checkpoint's per-bank manifest and preserve legal mixed
+  banks. Confirm the final 8-card target capacity, accuracy, and performance
+  separately.
+- Audit existing AFD async-Mega A4W4 template remnants before treating them as
+  reusable: current W4 wave GMM1 calls `RunGmm1A8W4` (FP8 static assertion), the
+  declared `ENABLE_A4W4` is not wired into that GMM1 path, and E2M1 mode
+  promotes intermediate activation quantization to FP8 and uses GMM2 A8W4.
+  Verify input quantization, post-SwiGLU activation quantization, and GMM2
+  against the frozen native reference. This is not a runtime/tiling-only switch
+  and the development estimate is not reduced before the audit passes.
+- C2/C1 communication choices belong to this phase. FP4 send/recv verification
+  is a C1 investigation, not a Phase 1 W8A8 or C2 prerequisite.
+
 ## 6. Acceptance gates
 
 ### 6.1 Two-layer numerical comparison
@@ -420,7 +531,15 @@ Synchronous F includes router, shared experts, and routed experts. Mega F return
 - verify that routed scaling is applied exactly once;
 - use a fixed-generation regression in addition to logits.
 
-The 97.65% GSM8K result remains a **task-level regression reference**, not sufficient numerical proof by itself. Keep the original `max_out_len=2048` contract and explicitly retain the two truncated samples; a full 4096-budget rerun is not required to start development. The device reference was collected at `370d120c`; `90a6a114` has not completed an NPU rerun. Record the distinction.
+The 97.65% GSM8K result is a W4A4 task-level reference from the 126/128 eager
+run. It is **not** the W8A8 Phase 1 accuracy contract and must not be relabeled
+as W8A8 or Mega accuracy. Phase 1 needs its own W8A8 numerical reference
+(fixed-routing FFN rows, expert counts, row ownership, and full FFN/logits
+comparison against the appropriate W8A8 reference). Keep the original W4A4
+`max_out_len=2048` contract and the two truncated samples for the later W4A4
+phase; a full 4096-budget rerun is not required to start development. The
+device reference was collected at `370d120c`; `90a6a114` has not completed an
+NPU rerun. Record the distinction.
 
 ### 6.2 Protocol and device
 
@@ -438,16 +557,30 @@ The 97.65% GSM8K result remains a **task-level regression reference**, not suffi
 
 | Topic | First-version decision |
 | --- | --- |
-| Compute backend | Reuse native W4A4 primitives for the correctness PoC with the staged interface; decide later whether to fuse into a target Mega kernel. |
-| Communication format | C2 (BF16 transport, F-side per-bank quantization) first; C1 FP4 payload+scale later. Record C2 bandwidth/workspace overhead. |
+| Compute backend | Phase 1: W8A8/MXFP8 using the target Mega A8W8/FP8 branch; W4A4 compute is Phase 2 (P6). |
+| Communication format | Phase 1: existing FP8 dispatch; C2 BF16/C1 FP4 are deferred to the W4A4 phase. |
 | BatchPlanV1 | `PROPOSE -> all F ACK -> COMMIT -> COMPLETE/RETIRE`; failed/missing ACK goes to `ABORT`, which revokes successful ACK reservations before source reuse; ACK means validated and resources retained; COMMIT forbids reselection. |
-| Accuracy contract | Fixed-routing row-level comparison first, then full FFN and teacher-forced logits; 97.65% GSM8K remains a task-level reference. |
-| Mixed banks | Select each bank’s original compute format; fail before startup with explicit “unsupported bank” error if a required format is not implemented. |
+| Accuracy contract | Phase 1 needs its own W8A8 reference; W4A4 97.65% GSM8K remains a later W4A4 task-level reference, not a W8A8 acceptance number. |
+| Mixed banks | Phase 2 W4A4: select each bank’s original compute format; fail before startup with explicit “unsupported bank” error if a required format is not implemented. Phase 1 W8A8 uses the W8A8 manifest and existing FP8 dispatch. |
 
 ## 8. Open questions for P0/review
 
-1. Exact interface for passing dynamic bank, effective row count, and per-bank expert counts into the native W4A4 compute sequence; how much host control round-trip is acceptable for the PoC?
-2. Exact `BatchPlanV1` control transport, ACK/COMMIT/ABORT implementation, partial-ACK revocation protocol, and reserved resource model; what must be device-resident versus host-mediated?
-3. For C2, the target Mega BF16 transport layout, buffer/capacity changes, and per-bank quantization metadata needed on F; C2 is a PoC choice and must not be mistaken for W4A8.
-4. Exact per-bank manifest schema and which W8A8 banks, if any, are actually traversed; unsupported-bank failure format and startup placement.
-5. Frozen row-level FFN tolerance, expert-count assertions, and fixed-input logits/generation regression set.
+1. Phase 1 W8A8/MXFP8 checkpoint identity: is `GLM-5.4-OPD-MXFP8`
+   (`mxfp8`, `fmt=e4m3`, block `[1,32]`) the selected Phase 1 weight set, and
+   can the target Mega A8W8/FP8 branch consume its weight/scale layout? INT8
+   per-channel is not assumed compatible.
+2. 8A16F candidate: do the three machines/24 ranks form one same-supernode MTE
+   domain (`topo_type=0`), and are the per-F-rank weights/scales, A
+   router/shared/attention/KV, workspace, and communication buffers within
+   capacity? No 8A16F AFD precedent is claimed.
+3. Exactly which target Mega model admission and weight-extraction changes are
+   needed for GLM W8A8; the current `MegaModelSpec`/`mega_weights` and DeepSeek
+   extractor are W4A8-specific.
+4. Exact `BatchPlanV1` control transport, ACK/COMMIT/ABORT implementation,
+   partial-ACK revocation protocol, and reserved resource model; what must be
+   device-resident versus host-mediated?
+5. Phase 2 W4A4: the existing A4W4 template audit above; C2 BF16/C1 FP4
+   communication choices; per-bank mixed-format manifest and 8-card
+   capacity/accuracy/performance acceptance.
+6. Frozen Phase 1 W8A8 row-level FFN tolerance, expert-count assertions, and
+   fixed-input logits/generation regression set.
