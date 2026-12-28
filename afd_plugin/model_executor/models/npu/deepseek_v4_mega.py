@@ -30,10 +30,15 @@ FLASH_GEOMETRIES = {"deepseek_v4": FLASH_GEOMETRY, "deepseek_v41": (5120, 2304, 
 def get_mega_model_spec(config: VllmConfig) -> MegaModelSpec:
     # Extend model admission here when another adapter is validated. Connector
     # and FFN execution consume the same explicit dimensions/weights contract.
+    from .glm54_mega import glm54_mega_model_spec, is_glm54_mega_config
+
+    if is_glm54_mega_config(config):
+        return glm54_mega_model_spec(config)
     if config.model_config.hf_config.model_type in FLASH_GEOMETRIES:
         return flash_mega_model_spec(config)
     raise ValueError(
-        "Mega supports the DeepSeek-V4-Flash and DeepSeek-V4.1-Flash model adapters"
+        "Mega supports the DeepSeek-V4-Flash, DeepSeek-V4.1-Flash, and "
+        "GLM-5.4 model adapters"
     )
 
 

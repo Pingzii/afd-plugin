@@ -27,6 +27,72 @@ from afd_plugin.model_executor.models.npu.glm54_weights import (  # noqa: E402
 from tests.unit.fakes.glm54 import Glm54TestLayout  # noqa: E402
 
 
+def test_glm54_mega_model_spec_accepts_w8a8_geometry():
+    from afd_plugin.model_executor.models.npu.glm54_mega import (
+        glm54_mega_model_spec,
+    )
+
+    text_config = SimpleNamespace(
+        model_type="glm_loop_text",
+        hidden_size=6144,
+        moe_intermediate_size=2048,
+        n_routed_experts=256,
+        num_experts_per_tok=8,
+        hidden_act="silu",
+    )
+    config = SimpleNamespace(
+        model_config=SimpleNamespace(
+            hf_config=SimpleNamespace(model_type="glm_loop"),
+            hf_text_config=text_config,
+        ),
+        additional_config={},
+    )
+
+    spec = glm54_mega_model_spec(config)
+
+    assert (spec.hidden_size, spec.intermediate_size, spec.num_experts, spec.top_k) == (
+        6144,
+        2048,
+        256,
+        8,
+    )
+    assert spec.activation_parameters == (
+        3.4028234663852886e38,
+        1.702,
+        1.0,
+    )
+
+
+def test_mega_model_spec_dispatches_glm54():
+    from afd_plugin.model_executor.models.npu.deepseek_v4_mega import (
+        get_mega_model_spec,
+    )
+
+    text_config = SimpleNamespace(
+        model_type="glm_loop_text",
+        hidden_size=6144,
+        moe_intermediate_size=2048,
+        n_routed_experts=256,
+        num_experts_per_tok=8,
+        hidden_act="silu",
+    )
+    config = SimpleNamespace(
+        model_config=SimpleNamespace(
+            hf_config=SimpleNamespace(
+                model_type="glm_loop",
+                architectures=["AFDGlm54MegaFFN"],
+            ),
+            hf_text_config=text_config,
+        ),
+        additional_config={},
+    )
+
+    spec = get_mega_model_spec(config)
+
+    assert spec.hidden_size == 6144
+    assert spec.num_experts == 256
+
+
 def _plan() -> Glm54ExecutionPlan:
     return Glm54ExecutionPlan(
         calls=(
