@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the AFD plugin project
-"""GLM-5.4 W8A8/MXFP8 Mega admission, FFN shell, and expert-weight extraction."""
+"""GLM-5.4 W8A8/MXFP8 and W4A8/MXFP4 Mega admission and F shell."""
 
 from __future__ import annotations
 
@@ -18,6 +18,7 @@ from afd_plugin.compat.patches.npu.glm54_config import (
 from afd_plugin.config import MEGA_CONNECTOR, parse_afd_config
 from afd_plugin.connectors.npu.async_mega.mega_layers import MegaModelSpec
 from afd_plugin.connectors.npu.async_mega.mega_weights import (
+    convert_expert_weights,
     convert_expert_weights_w8a8,
 )
 from afd_plugin.model_executor.models.npu.glm54 import (
@@ -44,11 +45,26 @@ _GLM54_MEGA_GEOMETRY = (6144, 2048, 256, 8)
 _MAX_SWIGLU_LIMIT = 3.4028234663852886e38
 _GLM54_MEGA_MODEL_TYPES = frozenset(("glm_loop", "glm_loop_text"))
 _MEGA_W8A8_OWNED_WEIGHTS = "_afd_mega_w8a8_owned_weights"
+_MEGA_W4A8_OWNED_WEIGHTS = "_afd_mega_w4a8_owned_weights"
 
 
 def _glm54_text_config(config: VllmConfig):
     model_config = config.model_config
     return getattr(model_config, "hf_text_config", model_config.hf_config)
+
+
+def _glm54_routed_scale_mode(native, text_config):
+    use_mha = text_config.model_type == "deepseek" or all(
+        (
+            getattr(text_config, "qk_nope_head_dim", 0) == 0,
+            getattr(text_config, "qk_rope_head_dim", 0) == 0,
+        )
+    )
+    if native.deepseek_v2.rocm_aiter_ops.is_fused_moe_enabled():
+        return native.deepseek_v2.RoutedScaleMode.ROUTER
+    if use_mha:
+        return native.deepseek_v2.RoutedScaleMode.OUTPUT
+    return native.deepseek_v2.RoutedScaleMode.OUTPUT_FP16_GUARD
 
 
 def is_glm54_mega_config(config: VllmConfig) -> bool:
@@ -81,12 +97,16 @@ def glm54_mega_model_spec(config: VllmConfig) -> MegaModelSpec:
     )
     if geometry != _GLM54_MEGA_GEOMETRY:
         raise ValueError(
-            "Mega GLM-5.4 requires the validated W8A8 checkpoint geometry "
-            f"{_GLM54_MEGA_GEOMETRY}, got {geometry}"
+            "Mega GLM-5.4 requires the validated W4A8/W8A8 checkpoint "
+            f"geometry {_GLM54_MEGA_GEOMETRY}, got {geometry}"
         )
-    if config.additional_config.get("enable_fused_mc2", 0):
+    if config.additional_config.get("enable_fused_mc2", 0) or (
+        config.kernel_config.moe_backend
+        in ("deep_gemm_mega_moe", "deep_gemm_mega_moe_opt")
+    ):
         raise ValueError(
-            "Mega GLM-5.4 requires enable_fused_mc2=0 for the target Mega path"
+            "Mega GLM-5.4 requires enable_fused_mc2=0 and a non-DeepGEMM "
+            "MegaMoE backend for packed layer weights"
         )
     swiglu_limit = getattr(text, "swiglu_limit", None)
     if swiglu_limit is None:
@@ -161,6 +181,39 @@ def _take_owner_w8a8_weights(
     return weights
 
 
+def _take_owner_w4a8_weights(
+    owner: nn.Module,
+    *,
+    hidden: int,
+    intermediate: int,
+) -> LayerWeights:
+    """Take sole ownership of one W4A8 packed-FP4 bank's output-major views.
+
+    The target Mega endpoint consumes packed FP4 weights and group-32 E8M0
+    scales. Convert once, replace the owner parameters, and return the same
+    storage on repeated extraction.
+    """
+    owned = getattr(owner, _MEGA_W4A8_OWNED_WEIGHTS, None)
+    if owned is not None:
+        return owned
+    weight1 = owner.w13_weight.detach().transpose(1, 2)
+    weight2 = owner.w2_weight.detach().transpose(1, 2)
+    scale1 = owner.w13_weight_scale.detach().view(torch.uint8).transpose(1, 2)
+    scale2 = owner.w2_weight_scale.detach().view(torch.uint8).transpose(1, 2)
+    weights = convert_expert_weights(
+        weight1,
+        weight2,
+        scale1,
+        scale2,
+        hidden=hidden,
+        intermediate=intermediate,
+    )
+    owner.w13_weight.data = weights[0][0].transpose(1, 2)
+    owner.w2_weight.data = weights[1][0].transpose(1, 2)
+    setattr(owner, _MEGA_W4A8_OWNED_WEIGHTS, weights)
+    return weights
+
+
 def extract_glm54_mega_expert_weights(
     layers: Iterable[object],
     plan: Glm54ExecutionPlan,
@@ -169,7 +222,7 @@ def extract_glm54_mega_expert_weights(
     hidden: int,
     intermediate: int,
 ) -> dict[int, LayerWeights]:
-    """Extract output-major W8A8 routed-expert views keyed by physical bank."""
+    """Extract output-major W4A8/W8A8 routed-expert views keyed by physical bank."""
     from vllm_ascend.quantization.quant_type import QuantType
 
     layers = tuple(layers)
@@ -179,16 +232,22 @@ def extract_glm54_mega_expert_weights(
         moe = layer.mlp
         experts = moe.experts
         owner = experts.routed_experts
-        if experts.quant_type != QuantType.W8A8MXFP or owner.dynamic_eplb:
+        if owner.moe_config.moe_parallel_config.enable_eplb:
+            raise ValueError("Mega GLM-5.4 routed experts require static weights")
+        if experts.quant_type == QuantType.W8A8MXFP:
+            take_weights = _take_owner_w8a8_weights
+        elif experts.quant_type == QuantType.W4A8MXFP:
+            take_weights = _take_owner_w4a8_weights
+        else:
             raise ValueError(
-                "Mega GLM-5.4 routed experts require static W8A8 MXFP weights"
+                "Mega GLM-5.4 routed experts require W4A8/W8A8 MXFP weights"
             )
         local = moe.n_local_physical_experts
         if moe.ep_rank != rank or moe.physical_expert_start != rank * local:
             raise ValueError("FFN EP rank must own contiguous experts")
         if descriptor.physical_bank in result:
             raise ValueError("GLM-5.4 Mega physical bank has multiple owners")
-        result[descriptor.physical_bank] = _take_owner_w8a8_weights(
+        result[descriptor.physical_bank] = take_weights(
             owner,
             hidden=hidden,
             intermediate=intermediate,
@@ -199,10 +258,10 @@ def extract_glm54_mega_expert_weights(
 
 
 class AFDGlm54MegaFFN(Glm54FfnShell):
-    """F-only GLM-5.4 Mega W8A8 shell with physical-bank weight extraction.
+    """F-only GLM-5.4 Mega shell for W4A8/W8A8 physical-bank extraction.
 
-    This is the Phase 1 W8A8/MXFP8 F-side slice. The A-side Mega adapter and
-    target device qualification are separate work; this class does not claim
+    This is the single-source F-side slice. The A-side Mega adapter and target
+    device qualification are separate work; this class does not claim
     end-to-end service qualification.
     """
 
@@ -252,6 +311,8 @@ class AFDGlm54MegaFFN(Glm54FfnShell):
             first_k_dense_replace=int(text_config.first_k_dense_replace),
         )
 
+        routed_scale_mode = _glm54_routed_scale_mode(native, text_config)
+
         def build_moe(descriptor: Glm54FfnModule) -> nn.Module:
             moe_config = copy(text_config)
             object.__setattr__(moe_config, "n_shared_experts", None)
@@ -260,9 +321,7 @@ class AFDGlm54MegaFFN(Glm54FfnShell):
                 parallel_config=role_vllm_config.parallel_config,
                 quant_config=role_vllm_config.quant_config,
                 prefix=descriptor.module_prefix,
-                apply_routed_scale_to_output=(
-                    not native.deepseek_v2.rocm_aiter_ops.is_fused_moe_enabled()
-                ),
+                routed_scale_mode=routed_scale_mode,
             )
             _drop_mega_f_router(moe)
             return moe

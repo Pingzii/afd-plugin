@@ -51,6 +51,7 @@ def test_glm54_mega_model_spec_accepts_w8a8_geometry():
             hf_text_config=text_config,
         ),
         additional_config={},
+        kernel_config=SimpleNamespace(moe_backend=None),
     )
 
     spec = glm54_mega_model_spec(config)
@@ -90,6 +91,7 @@ def test_mega_model_spec_dispatches_glm54():
             hf_text_config=text_config,
         ),
         additional_config={},
+        kernel_config=SimpleNamespace(moe_backend=None),
     )
 
     spec = get_mega_model_spec(config)
@@ -290,7 +292,7 @@ def _fake_mega_native(
             parallel_config,
             quant_config,
             prefix,
-            apply_routed_scale_to_output,
+            routed_scale_mode,
         ):
             super().__init__()
             self.config = config
@@ -326,6 +328,11 @@ def _fake_mega_native(
     deepseek_v2 = SimpleNamespace(
         DeepseekV2MoE=_MegaMoE,
         DeepseekV2Model=_DeepseekModel,
+        RoutedScaleMode=SimpleNamespace(
+            ROUTER="router",
+            OUTPUT="output",
+            OUTPUT_FP16_GUARD="output_fp16_guard",
+        ),
         rocm_aiter_ops=SimpleNamespace(is_fused_moe_enabled=lambda: False),
     )
     return SimpleNamespace(
@@ -384,7 +391,9 @@ def test_mega_ffn_load_weights_filters_to_routed_experts(monkeypatch):
 
 def _w8a8_owner():
     owner = SimpleNamespace(
-        dynamic_eplb=False,
+        moe_config=SimpleNamespace(
+            moe_parallel_config=SimpleNamespace(enable_eplb=False)
+        ),
         w13_weight=nn.Parameter(
             torch.zeros(1, 128, 128, dtype=torch.float8_e4m3fn),
             requires_grad=False,
@@ -692,7 +701,7 @@ def test_sync_ffn_allows_whole_bank_or_no_expert_exclusions(
     assert len(built) == 75
 
 
-def _load_glm54_a_weights(monkeypatch, weights):
+def _load_glm54_a_weights(monkeypatch, weights, *, connector=CAMP2P_CONNECTOR):
     pytest.importorskip("vllm")
     pytest.importorskip("vllm_ascend")
     from afd_plugin.model_executor.models.npu import glm54_a
@@ -717,6 +726,7 @@ def _load_glm54_a_weights(monkeypatch, weights):
         model=SimpleNamespace(loop_layout=object()),
         quant_config=None,
         _loaded_cycle_gates=None,
+        afd_config=SimpleNamespace(connector=connector),
     )
     loaded = glm54_a.AFDGlm54ForCausalLM.load_weights(fake_self, weights)
     return seen, loaded
@@ -762,3 +772,147 @@ def test_glm54_a_load_weights_accepts_unpaired_dense_bf16_kv_b_proj(monkeypatch)
     assert [name for name, _ in seen] == [weights[0][0]]
     assert seen[0][1].dtype == torch.bfloat16
     torch.testing.assert_close(seen[0][1], weight, rtol=0, atol=0)
+
+
+def test_glm54_a_mega_load_weights_keeps_gate_and_shared(monkeypatch):
+    weights = [
+        ("model.layers.3.mlp.gate.weight", torch.zeros(1)),
+        ("model.layers.3.mlp.shared_experts.down_proj.weight", torch.zeros(1)),
+        ("model.layers.3.mlp.experts.0.w13_weight", torch.zeros(1)),
+    ]
+
+    seen, _ = _load_glm54_a_weights(monkeypatch, weights, connector=MEGA_CONNECTOR)
+
+    assert {name for name, _ in seen} == {
+        "model.layers.3.mlp.gate.weight",
+        "model.layers.3.mlp.shared_experts.down_proj.weight",
+    }
+
+
+def test_glm54_a_mega_inventory_uses_physical_banks():
+    pytest.importorskip("vllm")
+    pytest.importorskip("vllm_ascend")
+    from afd_plugin.model_executor.models.npu import glm54_a
+
+    model = SimpleNamespace(
+        afd_config=SimpleNamespace(connector=MEGA_CONNECTOR),
+        _afd_plan=_plan(),
+    )
+
+    assert glm54_a.AFDGlm54Model.get_experts_layer_indices(model) == (26, 54)
+
+
+def test_glm54_a_mega_moe_keeps_gate_shared_and_routes_with_one_scale(monkeypatch):
+    pytest.importorskip("vllm")
+    pytest.importorskip("vllm_ascend")
+    from afd_plugin.model_executor.models.npu import glm54_a
+
+    captured: dict[str, object] = {}
+
+    class _Gate(nn.Module):
+        def __init__(self, *args, **kwargs):
+            super().__init__()
+            self.prefix = kwargs.get("prefix")
+            self.weight = nn.Parameter(torch.zeros(1))
+
+    class _MLP(nn.Module):
+        def __init__(self, *args, **kwargs):
+            super().__init__()
+            self.prefix = kwargs.get("prefix")
+            self.weight = nn.Parameter(torch.zeros(1))
+
+    class _Remote(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.layer_idx = None
+            self.calls = []
+
+        def forward(self, hidden_states, **kwargs):
+            self.calls.append((hidden_states, kwargs))
+            return hidden_states
+
+    def fake_build_expert(vllm_config, **kwargs):
+        captured["vllm_config"] = vllm_config
+        captured.update(kwargs)
+        return _Remote()
+
+    monkeypatch.setattr(glm54_a, "ReplicatedLinear", _Gate)
+    monkeypatch.setattr(glm54_a.native_v2, "DeepseekV2MLP", _MLP)
+    monkeypatch.setattr(glm54_a, "build_expert", fake_build_expert)
+    config = SimpleNamespace(
+        hidden_size=8,
+        moe_intermediate_size=4,
+        n_routed_experts=8,
+        n_shared_experts=1,
+        hidden_act="silu",
+        num_experts_per_tok=2,
+        norm_topk_prob=True,
+        routed_scaling_factor=2.5,
+        scoring_func="sigmoid",
+        n_group=1,
+        topk_group=1,
+        topk_method="noaux_tc",
+    )
+    vllm_config = SimpleNamespace(quant_config=None)
+
+    moe = glm54_a.AFDGlm54MegaMoE(
+        config=config,
+        layer_idx=26,
+        prefix="model.layers.26.mlp",
+        vllm_config=vllm_config,
+    )
+
+    assert isinstance(moe.gate, _Gate)
+    assert isinstance(moe.shared_experts, _MLP)
+    assert captured["gate"] is moe.gate
+    assert captured["routed_scaling_factor"] == 2.5
+    assert captured["routed_scale_mode"] == glm54_a.native_v2.RoutedScaleMode.ROUTER
+    assert captured["renormalize"] is True
+    assert captured["scoring_func"] == "sigmoid"
+    assert moe.experts.layer_idx == 26
+    hidden = torch.zeros(2, 8)
+    assert moe(hidden) is hidden
+    _, kwargs = moe.experts.calls[0]
+    assert kwargs["attention_gate"] is moe.gate
+    assert kwargs["shared_experts"] is moe.shared_experts
+    assert kwargs["router_logits"] is hidden
+
+
+def test_glm54_a_mega_later_cycle_shares_physical_bank_moe(monkeypatch):
+    pytest.importorskip("vllm")
+    pytest.importorskip("vllm_ascend")
+    from afd_plugin.model_executor.models.npu import glm54_a
+
+    monkeypatch.setattr(
+        glm54_a.native_glm,
+        "LoopAttention",
+        lambda *args, **kwargs: object(),
+    )
+    source = SimpleNamespace(
+        hidden_size=8,
+        use_mha=False,
+        use_sequence_parallel_moe=False,
+        routed_scaling_factor=2.5,
+        self_attn=object(),
+        mlp=object(),
+        input_layernorm=object(),
+        post_attention_layernorm=object(),
+    )
+    vllm_config = SimpleNamespace(
+        additional_config={
+            "afd": {
+                "role": "attention",
+                "connector": MEGA_CONNECTOR,
+                "compute_gate_on_attention": True,
+            }
+        }
+    )
+
+    layer = glm54_a.AFDGlm54LaterCycleLayer(
+        source,
+        "model.layers.54",
+        0,
+        vllm_config,
+    )
+
+    assert layer.mlp is source.mlp
