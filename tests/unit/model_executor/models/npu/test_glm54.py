@@ -419,7 +419,32 @@ def _w8a8_owner():
     return owner
 
 
-def _install_fake_quant_type(monkeypatch, quant_type):
+def _w4a8_owner():
+    owner = SimpleNamespace(
+        moe_config=SimpleNamespace(
+            moe_parallel_config=SimpleNamespace(enable_eplb=False)
+        ),
+        w13_weight=nn.Parameter(
+            torch.arange(1, 1 + 64 * 128, dtype=torch.uint8).reshape(1, 64, 128),
+            requires_grad=False,
+        ),
+        w2_weight=nn.Parameter(
+            torch.arange(1, 1 + 32 * 128, dtype=torch.uint8).reshape(1, 32, 128),
+            requires_grad=False,
+        ),
+        w13_weight_scale=nn.Parameter(
+            torch.arange(1, 1 + 2 * 128 * 2, dtype=torch.uint8).reshape(1, 2, 128, 2),
+            requires_grad=False,
+        ),
+        w2_weight_scale=nn.Parameter(
+            torch.arange(1, 1 + 1 * 128 * 2, dtype=torch.uint8).reshape(1, 1, 128, 2),
+            requires_grad=False,
+        ),
+    )
+    return owner
+
+
+def _install_fake_quant_type(monkeypatch, quant_type, w4a8_quant_type=None):
     import sys
     import types
 
@@ -428,7 +453,10 @@ def _install_fake_quant_type(monkeypatch, quant_type):
     quantization = types.ModuleType("vllm_ascend.quantization")
     quantization.__path__ = []
     module = types.ModuleType("vllm_ascend.quantization.quant_type")
-    module.QuantType = SimpleNamespace(W8A8MXFP=quant_type)
+    module.QuantType = SimpleNamespace(
+        W8A8MXFP=quant_type,
+        W4A8MXFP=w4a8_quant_type if w4a8_quant_type is not None else object(),
+    )
     monkeypatch.setitem(sys.modules, "vllm_ascend", package)
     monkeypatch.setitem(sys.modules, "vllm_ascend.quantization", quantization)
     monkeypatch.setitem(sys.modules, "vllm_ascend.quantization.quant_type", module)
@@ -476,6 +504,74 @@ def test_mega_ffn_extracts_physical_banks_without_duplicate_storage(monkeypatch)
     )
     assert repeated[26][0][0].data_ptr() == weights[26][0][0].data_ptr()
     assert repeated[54][1][0].data_ptr() == weights[54][1][0].data_ptr()
+
+
+def test_mega_ffn_extracts_w4a8_packing_axes_without_duplicate_storage(monkeypatch):
+    quant_type = object()
+    _install_fake_quant_type(monkeypatch, object(), w4a8_quant_type=quant_type)
+    owner = _w4a8_owner()
+    layers = [None] * 83
+    layers[26] = SimpleNamespace(
+        mlp=SimpleNamespace(
+            experts=SimpleNamespace(quant_type=quant_type, routed_experts=owner),
+            n_local_physical_experts=1,
+            ep_rank=0,
+            physical_expert_start=0,
+        )
+    )
+    plan = Glm54ExecutionPlan(
+        calls=(Glm54FfnCall(0, 26, 26, 26, 0, 0),),
+        physical_banks=(26,),
+        canonical_modules=(26,),
+    )
+    original_weight1 = owner.w13_weight.detach().clone()
+    original_weight2 = owner.w2_weight.detach().clone()
+    original_scale1 = owner.w13_weight_scale.detach().clone()
+    original_scale2 = owner.w2_weight_scale.detach().clone()
+
+    def convert(w1, w2, s1, s2, *, hidden, intermediate):
+        assert (hidden, intermediate) == (128, 64)
+        assert tuple(w1.shape) == (1, 128, 64)
+        assert tuple(w2.shape) == (1, 128, 32)
+        assert tuple(s1.shape) == (1, 128, 2, 2)
+        assert tuple(s2.shape) == (1, 128, 1, 2)
+        return [w1.contiguous() + 1], [w2.contiguous() + 2], [s1], [s2]
+
+    monkeypatch.setattr(glm54_mega, "convert_expert_weights", convert)
+    weights = glm54_mega.extract_glm54_mega_expert_weights(
+        layers,
+        plan,
+        rank=0,
+        hidden=128,
+        intermediate=64,
+    )
+
+    assert set(weights) == {26}
+    assert torch.equal(weights[26][0][0], original_weight1.transpose(1, 2) + 1)
+    assert torch.equal(weights[26][1][0], original_weight2.transpose(1, 2) + 2)
+    assert torch.equal(weights[26][2][0], original_scale1.transpose(1, 2))
+    assert torch.equal(weights[26][3][0], original_scale2.transpose(1, 2))
+    assert torch.equal(owner.w13_weight, original_weight1 + 1)
+    assert torch.equal(owner.w2_weight, original_weight2 + 2)
+    assert weights[26][0][0].data_ptr() == owner.w13_weight.data_ptr()
+    assert weights[26][1][0].data_ptr() == owner.w2_weight.data_ptr()
+    assert weights[26][0][0].untyped_storage().data_ptr() == (
+        owner.w13_weight.untyped_storage().data_ptr()
+    )
+    assert weights[26][1][0].untyped_storage().data_ptr() == (
+        owner.w2_weight.untyped_storage().data_ptr()
+    )
+
+    repeated = glm54_mega.extract_glm54_mega_expert_weights(
+        layers,
+        plan,
+        rank=0,
+        hidden=128,
+        intermediate=64,
+    )
+    assert repeated[26] is weights[26]
+    assert repeated[26][0][0].data_ptr() == weights[26][0][0].data_ptr()
+    assert repeated[26][2][0].data_ptr() == weights[26][2][0].data_ptr()
 
 
 def test_sync_ffn_builds_only_canonical_native_moe_modules(monkeypatch):
