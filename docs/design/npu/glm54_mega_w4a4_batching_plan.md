@@ -97,6 +97,38 @@ draft.
   quantization metadata. Actual checkpoint reads require the site with weight
   access; this analysis does not need model loading or an NPU.
 
+## 0.1 W4A8-MXFP single-source validation track
+
+The available W4A8 checkpoint makes a single-source async Mega model-adaptation
+pass the immediate next step; it does not replace the W8A8 batching work or its
+evidence.
+
+- Target the single-source `CAMAsyncMegaAFDConnector` GLM-5.4 path first. Do
+  not start cross-loop batching until this path is constructed and loaded.
+- Reuse the existing asynchronous GLM adapter work rather than building a second
+  full adapter: the GLM `MegaModelSpec`, W8A8 F shell/weight extraction, and
+  A-side router/shared wrapper provide the model layout and A/F framework. Add
+  the W4A8 admission and weight-conversion branch alongside the retained W8A8
+  branch.
+- Port the asynchronous adapter separately onto the 0.36 sync base. The sync
+  A/F adapter's 0.36 loop/layout/cycle-gate fixes must be preserved; do not
+  reintroduce the removed 0.34 `apply_routed_scale_to_output`,
+  `LoopConfig`, or `check_cycle_gate_weights` interfaces.
+- Reject `enable_fused_mc2` and DeepGEMM MegaMoE backends that change the
+  packed layer-weight layout. `enable_fused_mc2=0` alone is insufficient.
+- Format confirmation must cover actual loaded tensors, not only config names:
+  tensor dtype/shape, FP4 packing, group-32 E8M0 scales, and native post-load
+  parameter layout. `expert_dtype="fp4"` is an existing DeepSeek admission
+  condition, not a required GLM field; A8 is normally produced by runtime
+  dynamic quantization and cannot be inferred from the checkpoint name alone.
+- Order: confirm W4A8-MXFP format, capacity, and MTE topology; port the async
+  adapter to 0.36; construct/load A/F; align single-source routed FFN; run the
+  minimal async prefill/decode; only then admit batching.
+- Single-source numerical alignment uses the same checkpoint with fixed hidden
+  states and top-k, checking the routed output and that A-side shared/routed
+  composition applies the routed scaling exactly once.
+- Independent host protocol work may continue; device batching is deferred.
+
 ## 1. Decision
 
 FFN cross-loop ready batching will be implemented on the **asynchronous Mega connector** (`CAMAsyncMegaAFDConnector`), not on synchronous CAMP2P.
@@ -107,8 +139,10 @@ FFN cross-loop ready batching will be implemented on the **asynchronous Mega con
 - Phase 1 uses a W8A8/MXFP8 checkpoint to prove the GLM Mega adaptation and
   batching protocol. W4A4 compute/format support is Phase 2 and is no longer a
   prerequisite for the GLM adapter or host protocol.
-- A W4A8 Mega shortcut remains out of scope. The W4A8 label is not accepted in
-  place of the selected W8A8 format.
+- W8A8 work and evidence remain valid. A separate **W4A8-MXFP single-source
+  validation track** is now the immediate priority for the available W4A8
+  checkpoint; W4A8 remains a distinct format and is not a silent substitute for
+  W8A8. Cross-loop batching still follows single-source correctness.
 - The legacy W4A4 checkpoint name contains `prelude13-coda13-w8a8`. Its
   per-bank manifest remains required for the later W4A4 phase; legal mixed
   banks in that checkpoint must not be rejected merely because they are not
