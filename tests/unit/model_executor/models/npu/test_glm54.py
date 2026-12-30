@@ -392,7 +392,7 @@ def test_mega_ffn_load_weights_filters_to_routed_experts(monkeypatch):
 def _w8a8_owner():
     owner = SimpleNamespace(
         moe_config=SimpleNamespace(
-            moe_parallel_config=SimpleNamespace(enable_eplb=False)
+            moe_parallel_config=SimpleNamespace(enable_eplb=False, ep_rank=0)
         ),
         w13_weight=nn.Parameter(
             torch.zeros(1, 128, 128, dtype=torch.float8_e4m3fn),
@@ -422,7 +422,7 @@ def _w8a8_owner():
 def _w4a8_owner():
     owner = SimpleNamespace(
         moe_config=SimpleNamespace(
-            moe_parallel_config=SimpleNamespace(enable_eplb=False)
+            moe_parallel_config=SimpleNamespace(enable_eplb=False, ep_rank=0)
         ),
         w13_weight=nn.Parameter(
             torch.arange(1, 1 + 64 * 128, dtype=torch.uint8).reshape(1, 64, 128),
@@ -475,8 +475,6 @@ def test_mega_ffn_extracts_physical_banks_without_duplicate_storage(monkeypatch)
                     routed_experts=owner,
                 ),
                 n_local_physical_experts=1,
-                ep_rank=0,
-                physical_expert_start=0,
             )
         )
 
@@ -515,8 +513,6 @@ def test_mega_ffn_extracts_w4a8_packing_axes_without_duplicate_storage(monkeypat
         mlp=SimpleNamespace(
             experts=SimpleNamespace(quant_type=quant_type, routed_experts=owner),
             n_local_physical_experts=1,
-            ep_rank=0,
-            physical_expert_start=0,
         )
     )
     plan = Glm54ExecutionPlan(

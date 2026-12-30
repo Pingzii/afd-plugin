@@ -242,8 +242,8 @@ def extract_glm54_mega_expert_weights(
             raise ValueError(
                 "Mega GLM-5.4 routed experts require W4A8/W8A8 MXFP weights"
             )
-        local = moe.n_local_physical_experts
-        if moe.ep_rank != rank or moe.physical_expert_start != rank * local:
+        parallel = owner.moe_config.moe_parallel_config
+        if parallel.ep_rank != rank:
             raise ValueError("FFN EP rank must own contiguous experts")
         if descriptor.physical_bank in result:
             raise ValueError("GLM-5.4 Mega physical bank has multiple owners")
